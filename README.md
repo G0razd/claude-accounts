@@ -1,4 +1,4 @@
-# claude-accounts
+# Claude Accounts Manager
 
 Run [Claude Code](https://claude.com/claude-code) as a **named account** (`claude-work`, `claude-personal`, …) next to your normal login, so two or more Claude accounts can live on one machine without logging in and out. Tested in Git Bash on Windows, on Linux and in WSL.
 
