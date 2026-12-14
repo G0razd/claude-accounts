@@ -1,6 +1,6 @@
 # claude-accounts
 
-Run [Claude Code](https://claude.com/claude-code) as a **named account** (`claude-work`, `claude-personal`, …) next to your normal login, so two or more Claude accounts can live on one machine without logging in and out. Works in Git Bash on Windows, on Linux and in WSL.
+Run [Claude Code](https://claude.com/claude-code) as a **named account** (`claude-work`, `claude-personal`, …) next to your normal login, so two or more Claude accounts can live on one machine without logging in and out. Tested in Git Bash on Windows, on Linux and in WSL.
 
 > **Tokens are personal.** Use the token of **your own** Claude account, made by you with `claude setup-token`. Never use someone else's token, never share yours, never paste one into chat, a ticket or a commit. This repo contains no token and must never get one.
 
