@@ -1,0 +1,9 @@
+secrets/
+*-oauth-token
+vault-password
+*.enc
+*.vault
+*.tmp
+.env
+.env.*
+.temp/

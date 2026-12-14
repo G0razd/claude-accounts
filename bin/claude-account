@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+secrets_dir="${HOME}/.claude/secrets"
+bin_dir="${HOME}/.local/bin"
+vault_file="${CLAUDE_VAULT_FILE:-}"
+vault_iter=600000
+self="$bin_dir/claude-account"
+
+usage() {
+  cat <<USAGE
+claude-account — run Claude Code as a named account, and manage the named tokens.
+
+  claude-<name> [claude args…]           run as <name> (shims made by \`add\`)
+  claude-account run <name> [claude args…]
+
+  claude-account add <name> <token>      save the token and create the claude-<name> shim
+                                         (re-seals the vault when \$CLAUDE_VAULT_FILE is set)
+  claude-account list                    accounts with a token on this machine
+  claude-account seal                    encrypt every token into the vault (needs \$CLAUDE_VAULT_FILE)
+  claude-account unseal                  restore every token from the vault (needs \$CLAUDE_VAULT_FILE)
+
+Token of <name>, first hit wins: --token <tok>, \$CLAUDE_<NAME>_OAUTH_TOKEN,
+$secrets_dir/<name>-oauth-token.
+Run flags: --which-token, --ask-permissions (default passes --dangerously-skip-permissions),
+--save-token <tok>.
+The vault is optional: set \$CLAUDE_VAULT_FILE to a path to use one (AES-256-CBC, PBKDF2-SHA256 ${vault_iter} iterations).
+Its password comes from \$CLAUDE_VAULT_PASSWORD, else $secrets_dir/vault-password, else it is asked for.
+USAGE
+}
+
+token_file() { echo "$secrets_dir/$1-oauth-token"; }
+
+valid_name() {
+  [[ "$1" =~ ^[a-z][a-z0-9-]*$ ]] && [ "$1" != main ] && [ "$1" != account ] || {
+    echo "claude-account: \"$1\" is not a valid account name (lowercase, digits, dashes; not main/account)" >&2
+    exit 1
+  }
+}
+
+need_vault() {
+  [ -n "$vault_file" ] || {
+    echo "claude-account: no vault configured: set CLAUDE_VAULT_FILE to the vault path" >&2
+    exit 1
+  }
+}
+
+vault_password() {
+  local password_file="$secrets_dir/vault-password"
+  if [ -z "${CLAUDE_VAULT_PASSWORD:-}" ] && [ -s "$password_file" ]; then
+    CLAUDE_VAULT_PASSWORD=$(tr -d '\r\n' <"$password_file")
+  fi
+  if [ -z "${CLAUDE_VAULT_PASSWORD:-}" ]; then
+    { : </dev/tty; } 2>/dev/null || {
+      echo "claude-account: no vault password: write it to $password_file or set CLAUDE_VAULT_PASSWORD" >&2
+      exit 1
+    }
+    read -rsp "vault password: " CLAUDE_VAULT_PASSWORD </dev/tty
+    echo >&2
+  fi
+  export CLAUDE_VAULT_PASSWORD
+}
+
+save_token() {
+  mkdir -p "$secrets_dir"
+  (umask 077; printf '%s\n' "$2" > "$(token_file "$1")")
+  chmod 600 "$(token_file "$1")"
+}
+
+make_shim() {
+  mkdir -p "$bin_dir"
+  printf '#!/usr/bin/env bash\nexec "%s" run %s "$@"\n' "$self" "$1" > "$bin_dir/claude-$1"
+  chmod +x "$bin_dir/claude-$1"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      printf '@echo off\r\nset "GITBASH=%%ProgramFiles%%\\Git\\bin\\bash.exe"\r\nif not exist "%%GITBASH%%" set "GITBASH=%%LOCALAPPDATA%%\\Programs\\Git\\bin\\bash.exe"\r\n"%%GITBASH%%" "%%~dp0claude-account" run %s %%*\r\n' "$1" > "$bin_dir/claude-$1.cmd" ;;
+  esac
+}
+
+names() {
+  for file in "$secrets_dir"/*-oauth-token; do
+    [ -e "$file" ] || continue
+    basename "$file" -oauth-token
+  done
+}
+
+seal() {
+  need_vault
+  vault_password
+  mkdir -p "$(dirname "$vault_file")"
+  local name
+  for name in $(names); do printf '%s=%s\n' "$name" "$(head -n1 "$(token_file "$name")" | tr -d '\r\n')"; done |
+    openssl enc -aes-256-cbc -pbkdf2 -md sha256 -iter "$vault_iter" -salt -a -pass env:CLAUDE_VAULT_PASSWORD -out "$vault_file.tmp"
+  mv "$vault_file.tmp" "$vault_file"
+  echo "sealed $(names | wc -l | tr -d ' ') tokens into $vault_file"
+}
+
+unseal() {
+  need_vault
+  vault_password
+  local plain line name
+  plain=$(openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$vault_iter" -a -pass env:CLAUDE_VAULT_PASSWORD -in "$vault_file") || {
+    echo "claude-account: wrong password or damaged vault" >&2
+    exit 1
+  }
+  while IFS= read -r line; do
+    name=${line%%=*}
+    [ -n "$name" ] || continue
+    save_token "$name" "${line#*=}"
+    make_shim "$name"
+    echo "restored $name"
+  done <<<"$plain"
+}
+
+run_as() {
+  local name="$1" token="" source="" which=0 skip=1 env_var passthrough=()
+  shift
+  valid_name "$name"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token)        token="${2:?--token needs a value}"; source="--token"; shift 2 ;;
+      --token=*)      token="${1#--token=}"; source="--token"; shift ;;
+      --save-token)   save_token "$name" "${2:?--save-token needs a value}"; echo "saved $(token_file "$name")"; exit 0 ;;
+      --save-token=*) save_token "$name" "${1#--save-token=}"; echo "saved $(token_file "$name")"; exit 0 ;;
+      --which-token)  which=1; shift ;;
+      --ask-permissions) skip=0; shift ;;
+      --help-account) usage; exit 0 ;;
+      *)              passthrough+=("$1"); shift ;;
+    esac
+  done
+  env_var="CLAUDE_$(tr 'a-z-' 'A-Z_' <<<"$name")_OAUTH_TOKEN"
+  if [ -z "$token" ] && [ -n "${!env_var:-}" ]; then token="${!env_var}"; source="env $env_var"; fi
+  if [ -z "$token" ] && [ -r "$(token_file "$name")" ]; then
+    token="$(head -n1 "$(token_file "$name")" | tr -d '\r\n')"; source="file $(token_file "$name")"
+  fi
+  if [ -z "$token" ]; then
+    echo "claude-$name: no token. Add one with: claude-account add $name <token>" >&2
+    exit 1
+  fi
+  if [ "$which" = 1 ]; then echo "token source: $source (…${token: -6})"; exit 0; fi
+  export CLAUDE_CODE_OAUTH_TOKEN="$token"
+  local claude_args=()
+  [ "$skip" = 1 ] && claude_args+=(--dangerously-skip-permissions)
+  exec claude ${claude_args[@]+"${claude_args[@]}"} ${passthrough[@]+"${passthrough[@]}"}
+}
+
+case "${1:-}" in
+  run)    shift; run_as "${1:?claude-account run <name>}" "${@:2}" ;;
+  add)
+    valid_name "${2:?claude-account add <name> <token>}"
+    save_token "$2" "${3:?claude-account add <name> <token>}"
+    make_shim "$2"
+    echo "added $2: run it with claude-$2"
+    if [ -n "$vault_file" ]; then seal; fi ;;
+  list)   names ;;
+  seal)   seal ;;
+  unseal) unseal ;;
+  *)      usage ;;
+esac
